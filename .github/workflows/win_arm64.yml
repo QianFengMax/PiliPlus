@@ -37,6 +37,16 @@ jobs:
         with:
           channel: stable
           flutter-version-file: pubspec.yaml
+          # Must be explicit: on an Arm64 host the action defaults this input to
+          # runner.arch (ARM64), and setup.sh filters the Windows release
+          # manifest by that value. Every Windows entry is tagged
+          # dart_sdk_arch=x64, so arm64 matches zero entries and the action
+          # fails with "Unable to determine Flutter version".
+          #
+          # The SDK zip itself is architecture-neutral (it bundles an x64
+          # dart-sdk), which is why x64 is the value that resolves. The next
+          # step swaps in the native arm64 Dart SDK.
+          architecture: x64
           cache: true
 
       # The Windows release manifest only ships one SDK archive per version and
