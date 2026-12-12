@@ -76,6 +76,30 @@ function(check_directory_exists_and_not_empty dir result_var)
   endif()
 endfunction()
 
+# Extractor for .7z archives.
+#
+# `cmake -E tar` cannot read LZMA-compressed .7z payloads ("Lzma library error:
+# Invalid options"), and these archives are 7z+LZMA2. 7-Zip is available on the
+# windows-11-arm image, so use it and fail loudly if it is missing rather than
+# producing a half-extracted directory that later fails to link.
+find_program(SEVENZ_EXECUTABLE NAMES 7z 7za 7zz)
+if(NOT SEVENZ_EXECUTABLE)
+  message(FATAL_ERROR "7-Zip (7z) is required to extract the native archives but was not found in PATH.")
+endif()
+message(STATUS "Using 7-Zip: ${SEVENZ_EXECUTABLE}")
+
+function(extract_7z archive destination)
+  message(STATUS "Extracting ${archive}...")
+  execute_process(
+    COMMAND "${SEVENZ_EXECUTABLE}" x -y "-o${destination}" "${archive}"
+    RESULT_VARIABLE extract_result
+    OUTPUT_QUIET
+  )
+  if(NOT extract_result EQUAL 0)
+    message(FATAL_ERROR "Failed to extract ${archive} (7-Zip exit code ${extract_result}).")
+  endif()
+endfunction()
+
 # libmpv archive containing the pre-built shared libraries & headers.
 # ARM64 build, includes MPV_RENDER_API_TYPE_OPENGL support.
 set(LIBMPV "mpv-dev-aarch64-20261123-git-b0841e8c4d.7z")
@@ -98,17 +122,21 @@ check_directory_exists_and_not_empty(${LIBMPV_SRC} LIBMPV_SRC_VALID)
 
 # Extract the libmpv archive.
 if(NOT LIBMPV_SRC_VALID)
-  message(STATUS "Extracting ${LIBMPV}...")
-  make_directory("${LIBMPV_SRC}")
-  add_custom_target("${PROJECT_NAME}_LIBMPV_EXTRACT" ALL)
-  add_custom_command(
-    TARGET "${PROJECT_NAME}_LIBMPV_EXTRACT"
-    COMMAND "${CMAKE_COMMAND}" -E tar xzf "\"${LIBMPV_ARCHIVE}\""
-    COMMAND xcopy "\"${LIBMPV_SRC}/include/mpv\"" "\"${LIBMPV_SRC}/mpv\"" /E /H /C /I
-    COMMAND rmdir "\"${LIBMPV_SRC}/include\"" /S /Q
-    COMMAND ren "\"${LIBMPV_SRC}/mpv\"" "\"include\""
-    WORKING_DIRECTORY "${LIBMPV_SRC}"
-  )
+  extract_7z("${LIBMPV_ARCHIVE}" "${LIBMPV_SRC}")
+
+  # The archive lays headers out under include/mpv; media_kit_video compiles
+  # against <mpv/client.h>, so flatten include/mpv -> include.
+  if(EXISTS "${LIBMPV_SRC}/include/mpv")
+    file(GLOB mpv_headers "${LIBMPV_SRC}/include/mpv/*")
+    file(MAKE_DIRECTORY "${LIBMPV_SRC}/include_tmp")
+    file(COPY ${mpv_headers} DESTINATION "${LIBMPV_SRC}/include_tmp")
+    file(REMOVE_RECURSE "${LIBMPV_SRC}/include")
+    file(RENAME "${LIBMPV_SRC}/include_tmp" "${LIBMPV_SRC}/include")
+  endif()
+
+  if(NOT EXISTS "${LIBMPV_SRC}/libmpv.dll.a")
+    message(FATAL_ERROR "libmpv import library missing after extraction: ${LIBMPV_SRC}/libmpv.dll.a")
+  endif()
 endif()
 
 # ------------------------------------------------------------------------------
@@ -135,14 +163,11 @@ check_directory_exists_and_not_empty(${ANGLE_SRC} ANGLE_SRC_VALID)
 
 # Extract the ANGLE archive.
 if(NOT ANGLE_SRC_VALID)
-  message(STATUS "Extracting ${ANGLE}...")
-  make_directory("${ANGLE_SRC}")
-  add_custom_target("${PROJECT_NAME}_ANGLE_EXTRACT" ALL)
-  add_custom_command(
-    TARGET "${PROJECT_NAME}_ANGLE_EXTRACT"
-    COMMAND "${CMAKE_COMMAND}" -E tar xzf "\"${ANGLE_ARCHIVE}\""
-    WORKING_DIRECTORY "${ANGLE_SRC}"
-  )
+  extract_7z("${ANGLE_ARCHIVE}" "${ANGLE_SRC}")
+
+  if(NOT EXISTS "${ANGLE_SRC}/lib/libEGL.dll.lib")
+    message(FATAL_ERROR "ANGLE import library missing after extraction: ${ANGLE_SRC}/lib/libEGL.dll.lib")
+  endif()
 endif()
 
 # ------------------------------------------------------------------------------
