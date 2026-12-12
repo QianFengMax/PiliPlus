@@ -182,6 +182,23 @@ jobs:
           "INNO_SETUP_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           & (Join-Path $found 'ISCC.exe') /? | Select-Object -First 2
 
+      # The stock Inno Setup install ships English messages only, but
+      # windows/packaging/exe/inno_setup.iss references
+      # Languages\ChineseSimplified.isl. Upstream CI copies it in explicitly;
+      # without it ISCC aborts at the [Languages] section and no installer is
+      # produced.
+      - name: Add Chinese language file for Inno Setup
+        shell: pwsh
+        run: |
+          $source = 'windows/packaging/exe/ChineseSimplified.isl'
+          if (-not (Test-Path $source)) { throw "missing language file: $source" }
+          $target = Join-Path $env:INNO_SETUP_PATH 'Languages/ChineseSimplified.isl'
+          $dir = Split-Path $target -Parent
+          if (-not (Test-Path $dir)) { throw "Inno Setup Languages dir missing: $dir" }
+          Copy-Item $source $target -Force
+          Write-Host "installed $target"
+          Get-Item $target | Select-Object FullName, Length
+
       - name: Add fastforge
         shell: pwsh
         run: |
