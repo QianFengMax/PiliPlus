@@ -40,36 +40,40 @@ if (-not (Test-Path $GitCacheDir)) {
 # ---------------------------------------------------------------------------
 Write-Step "Patching media_kit_libs_windows_video for ARM64"
 
-$mkLibs = Get-ChildItem $GitCacheDir -Directory |
+# The pub git cache can hold several media-kit checkouts (audio_service and
+# friends live in the same upstream repo), and flutter resolves plugins through
+# windows/flutter/ephemeral/.plugin_symlinks. Instead of guessing which checkout
+# is used, patch every candidate - that way whichever one the build resolves is
+# guaranteed to carry the ARM64 archive settings.
+$mkTargets = @(Get-ChildItem $GitCacheDir -Directory |
     Where-Object { $_.Name -like "media-kit-*" } |
-    Sort-Object Name |
     ForEach-Object {
         $candidate = Join-Path $_.FullName "libs/windows/media_kit_libs_windows_video/windows/CMakeLists.txt"
         if (Test-Path $candidate) { Get-Item $candidate }
-    } |
-    Select-Object -Last 1
+    })
 
-if (-not $mkLibs) {
+if ($mkTargets.Count -eq 0) {
     throw "media_kit_libs_windows_video CMakeLists.txt not found under $GitCacheDir"
 }
-
-Write-Host "target: $($mkLibs.FullName)"
 
 $override = Join-Path $RepoRoot "lib/scripts/win_arm64/media_kit_libs_windows_video.CMakeLists.txt"
 if (-not (Test-Path $override)) {
     throw "ARM64 CMakeLists override missing at $override"
 }
 
-Copy-Item $override $mkLibs.FullName -Force
+foreach ($target in $mkTargets) {
+    Write-Host "target: $($target.FullName)"
+    Copy-Item $override $target.FullName -Force
 
-$patched = Get-Content $mkLibs.FullName -Raw
-if ($patched -notmatch "mpv-dev-aarch64") {
-    throw "media_kit_libs_windows_video override did not apply"
+    $patched = Get-Content $target.FullName -Raw
+    if ($patched -notmatch "mpv-dev-aarch64") {
+        throw "media_kit_libs_windows_video override did not apply to $($target.FullName)"
+    }
+    if ($patched -notmatch "windows-arm64") {
+        throw "media_kit_libs_windows_video override is missing the ARM64 ANGLE archive in $($target.FullName)"
+    }
 }
-if ($patched -notmatch "windows-arm64") {
-    throw "media_kit_libs_windows_video override is missing the ARM64 ANGLE archive"
-}
-Write-Host "OK: ARM64 libmpv + ANGLE configured" -ForegroundColor Green
+Write-Host "OK: ARM64 libmpv + ANGLE configured in $($mkTargets.Count) checkout(s)" -ForegroundColor Green
 
 # ---------------------------------------------------------------------------
 # 2. flutter_inappwebview_windows -> cpuinfo include fix
@@ -117,7 +121,94 @@ if ($verified -match 'init_unknown\.hpp') {
 }
 
 # ---------------------------------------------------------------------------
-# 3. sanity check: confirm the toolchain really targets ARM64
+# 3. drop any cached x64 native libraries
+# ---------------------------------------------------------------------------
+# media_kit_libs_windows_video extracts libmpv/ANGLE into the CMake binary dir
+# and `check_directory_exists_and_not_empty` makes it reuse whatever is already
+# there. A directory left over from an x64 build (or a shared CI cache) would be
+# silently relinked into the ARM64 plugin and fail with LNK4272 / LNK2019, so
+# the extraction targets are removed and redownloaded.
+Write-Step "Clearing cached native libraries"
+
+$staleDirs = @(Get-ChildItem -Path 'build' -Directory -Recurse -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -in @('libmpv', 'ANGLE') })
+
+foreach ($dir in $staleDirs) {
+    $mpv = Join-Path $dir.FullName 'libmpv-2.dll'
+    $egl = Join-Path $dir.FullName 'lib/libEGL.dll'
+    $check = if (Test-Path $mpv) { $mpv } elseif (Test-Path $egl) { $egl } else { $null }
+
+    if ($check) {
+        $fs = [System.IO.File]::OpenRead($check)
+        try {
+            $br = New-Object System.IO.BinaryReader $fs
+            $fs.Position = 0x3C
+            $peOffset = $br.ReadInt32()
+            $fs.Position = $peOffset
+            $sig = $br.ReadUInt32()
+            $machine = if ($sig -eq 0x00004550) { $br.ReadUInt16() } else { -1 }
+        }
+        finally { $fs.Close() }
+
+        if ($machine -ne 0xAA64) {
+            Write-Host "removing $($dir.FullName) (machine 0x$('{0:X}' -f $machine), not ARM64)"
+            Remove-Item $dir.FullName -Recurse -Force
+        }
+        else {
+            Write-Host "keeping $($dir.FullName) (already ARM64)"
+        }
+    }
+    else {
+        Write-Host "removing $($dir.FullName) (empty or unresolved)"
+        Remove-Item $dir.FullName -Recurse -Force
+    }
+}
+Write-Host "OK: no x64 native libraries remain" -ForegroundColor Green
+
+# ---------------------------------------------------------------------------
+# 4. verify the ARM64 CMakeLists is what CMake will actually read
+# ---------------------------------------------------------------------------
+# The build directory is reused (`--skip-clean` in CI), and flutter resolves
+# plugins through windows/flutter/ephemeral/.plugin_symlinks. Patch through the
+# resolved path too, so a stale symlink cannot point back at an unpatched copy,
+# and assert that the file the build will read really carries the ARM64 setup.
+Write-Step "Verifying the CMakeLists CMake will read"
+
+$symlinkRoot = Join-Path $RepoRoot 'windows/flutter/ephemeral/.plugin_symlinks'
+if (Test-Path $symlinkRoot) {
+    $resolved = Join-Path $symlinkRoot 'media_kit_libs_windows_video/windows/CMakeLists.txt'
+    if (Test-Path $resolved) {
+        $real = (Get-Item $resolved).ResolvedTarget
+        Write-Host "symlink resolves to: $real"
+        $content = Get-Content $resolved -Raw
+        if ($content -notmatch 'mpv-dev-aarch64') {
+            throw "the CMakeLists reached through .plugin_symlinks is not the ARM64 override"
+        }
+        Write-Host "OK: plugin symlink carries the ARM64 override" -ForegroundColor Green
+    }
+    else {
+        Write-Host "note: media_kit_libs_windows_video symlink not present yet (first configure creates it)"
+    }
+}
+else {
+    Write-Host "note: no .plugin_symlinks directory yet (first configure creates it)"
+}
+
+# A reused CMake cache keeps the dependency graph it built the first time, so a
+# rewritten CMakeLists can be ignored entirely. Dropping the cache forces a
+# clean re-configure while keeping the Flutter SDK cache intact.
+$cmakeCacheDirs = @(Get-ChildItem -Path 'build/windows' -Directory -Recurse -Filter 'arm64' -ErrorAction SilentlyContinue)
+foreach ($dir in $cmakeCacheDirs) {
+    $cache = Join-Path $dir.FullName 'CMakeCache.txt'
+    if (Test-Path $cache) {
+        Write-Host "clearing CMake cache: $($dir.FullName)"
+        Remove-Item (Join-Path $dir.FullName 'CMakeCache.txt') -Force
+        Remove-Item (Join-Path $dir.FullName 'CMakeFiles') -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 5. sanity check: confirm the toolchain really targets ARM64
 # ---------------------------------------------------------------------------
 Write-Step "Verifying ARM64 toolchain"
 
