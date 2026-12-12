@@ -15,8 +15,16 @@ SolidCompression=yes
 SetupIconFile={{SETUP_ICON_FILE}}
 WizardStyle=modern
 PrivilegesRequired={{PRIVILEGES_REQUIRED}}
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+; ---------------------------------------------------------------------------
+; PiliPlus Windows ARM64 override.
+;
+; Upstream pins this to x64, which makes the installer refuse to run on an
+; Arm64 machine and would additionally place the payload in the x64 view of
+; the registry/filesystem. windows-arm64 is the correct Inno Setup identifier
+; for a native Arm64 installer (Inno Setup 6.3+).
+; ---------------------------------------------------------------------------
+ArchitecturesAllowed=arm64
+ArchitecturesInstallIn64BitMode=arm64
 
 [Code]
 procedure KillOldProcess;

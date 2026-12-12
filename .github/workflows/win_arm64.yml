@@ -1,0 +1,215 @@
+name: Build for Windows ARM64
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "tag"
+        required: false
+        default: ""
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "tag"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-windows-arm64-app:
+    name: Release Windows ARM64
+    # windows-11-arm is a native Windows-on-Arm host: Flutter 3.47.9 picks
+    # TargetPlatform.windows_arm64 automatically there and the Dart SDK / engine
+    # downloaded for it are ARM64, so the produced binary is native, not x64
+    # running under emulation.
+    runs-on: windows-11-arm
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Setup flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          cache: true
+
+      # The Windows release manifest only ships one SDK archive per version and
+      # every entry is tagged dart_sdk_arch=x64, so requesting ~arm64~ from
+      # flutter-action makes it match zero entries and fail. The SDK zip itself
+      # is architecture-neutral: it bundles an x64 dart-sdk by default, and
+      # Flutter downloads the matching engine per target platform later.
+      #
+      # Dropping the stamp makes bin/internal/update_dart_sdk.ps1 notice the
+      # host (PROCESSOR_ARCHITECTURE=ARM64) and pull dart-sdk-windows-arm64.zip
+      # for the same engine version. Flutter 3.47.9 then defaults
+      # build windows to TargetPlatform.windows_arm64 on an Arm64 host.
+      - name: Switch Dart SDK to native arm64
+        shell: pwsh
+        run: |
+          Write-Host "flutter root: $env:FLUTTER_ROOT"
+          $stamp = "$env:FLUTTER_ROOT\bin\cache\engine-dart-sdk.stamp"
+          if (Test-Path $stamp) { Remove-Item $stamp -Force }
+          # Force the arm64 selection explicitly instead of relying on the
+          # PROCESSOR_ARCHITECTURE probe alone.
+          $env:FLUTTER_HOST_ARCH = "arm64"
+          dart --version
+          # Persist the override for later steps (dart pub global activate, etc).
+          "FLUTTER_HOST_ARCH=arm64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Verify native arm64 toolchain
+        shell: pwsh
+        run: |
+          Write-Host "PROCESSOR_ARCHITECTURE = $env:PROCESSOR_ARCHITECTURE"
+          if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') {
+            throw "runner is not ARM64: $env:PROCESSOR_ARCHITECTURE"
+          }
+          flutter --version
+          Write-Host "---- dart ----"
+          dart --version
+          $dartExe = (Get-Command dart).Source
+          Write-Host "dart.exe: $dartExe"
+          # A native ARM64 dart.exe is unavoidable: if the SDK fell back to the
+          # emulated x64 build, the resulting app would be mislabelled.
+          $fs = [System.IO.File]::OpenRead($dartExe)
+          try {
+            $br = New-Object System.IO.BinaryReader $fs
+            $fs.Position = 0x3C
+            $peOffset = $br.ReadInt32()
+            $fs.Position = $peOffset
+            $sig = $br.ReadUInt32()
+            if ($sig -ne 0x00004550) { throw "$dartExe is not a PE file" }
+            $machine = $br.ReadUInt16()
+          } finally { $fs.Close() }
+          Write-Host "dart.exe PE Machine = 0x$('{0:X}' -f $machine)"
+          if ($machine -ne 0xAA64) {
+            throw "dart.exe is not native ARM64 (machine 0x$('{0:X}' -f $machine)) - SDK fell back to x64"
+          }
+          Write-Host "OK: native ARM64 Dart SDK" -ForegroundColor Green
+          Write-Host "cmake: $((Get-Command cmake -ErrorAction SilentlyContinue).Source)"
+          Write-Host "7z: $((Get-Command 7z -ErrorAction SilentlyContinue).Source)"
+
+      - name: Locate Inno Setup
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\Inno Setup 6",
+            "${env:ProgramFiles(x86)}\Inno Setup 6",
+            "C:\Program Files (x86)\Inno Setup 6",
+            "C:\Program Files\Inno Setup 6"
+          )
+          $found = $null
+          foreach ($dir in $candidates) {
+            if ($dir -and (Test-Path (Join-Path $dir 'ISCC.exe'))) { $found = $dir; break }
+          }
+          if (-not $found) {
+            $iscc = Get-ChildItem 'C:\Program Files*' -Directory -Filter 'Inno Setup*' -ErrorAction SilentlyContinue
+            if ($iscc) { $found = $iscc[0].FullName }
+          }
+          if (-not $found) {
+            Write-Host "Inno Setup not found, installing via choco..."
+            choco install innosetup -y --no-progress
+            foreach ($dir in $candidates) {
+              if ($dir -and (Test-Path (Join-Path $dir 'ISCC.exe'))) { $found = $dir; break }
+            }
+          }
+          if (-not $found) { throw "Inno Setup (ISCC.exe) not found" }
+          Write-Host "Inno Setup: $found"
+          "INNO_SETUP_PATH=$found" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & (Join-Path $found 'ISCC.exe') /? | Select-Object -First 2
+
+      - name: Add fastforge
+        run: dart pub global activate fastforge
+
+      - name: Set and Extract version
+        shell: pwsh
+        run: lib/scripts/build.ps1
+
+      - name: Apply Patch
+        shell: pwsh
+        run: lib/scripts/patch.ps1 windows
+
+      - name: Apply Windows ARM64 fixes
+        shell: pwsh
+        run: lib/scripts/win_arm64/apply_arm64_fixes.ps1
+
+      - name: Build Windows ARM64
+        run: |
+          fastforge package --platform windows --targets exe --flutter-build-args="dart-define-from-file=pili_release.json,no-pub" --skip-clean
+
+      - name: Verify produced binary is ARM64
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path 'build/windows/arm64' -Recurse -Filter 'piliplus.exe' | Select-Object -First 1
+          if (-not $exe) {
+            $exe = Get-ChildItem -Path 'build/windows' -Recurse -Filter '*.exe' |
+                   Where-Object { $_.Name -notlike '*setup*' } | Select-Object -First 1
+          }
+          if (-not $exe) { throw "no built executable found" }
+          Write-Host "exe: $($exe.FullName) ($($exe.Length) bytes)"
+          # PE header: offset 0x3C -> PE sig -> COFF Machine field
+          $fs = [System.IO.File]::OpenRead($exe.FullName)
+          try {
+            $br = New-Object System.IO.BinaryReader $fs
+            $fs.Position = 0x3C
+            $peOffset = $br.ReadInt32()
+            $fs.Position = $peOffset
+            $sig = $br.ReadUInt32()
+            if ($sig -ne 0x00004550) { throw "not a PE file" }
+            $machine = $br.ReadUInt16()
+          } finally { $fs.Close() }
+          $names = @{ 0x8664 = 'x64'; 0xAA64 = 'ARM64'; 0x14c = 'x86'; 0x1c4 = 'ARM' }
+          $arch = $names[[int]$machine]
+          Write-Host "PE Machine = 0x$('{0:X}' -f $machine) ($arch)"
+          if ($machine -ne 0xAA64) {
+            throw "the built executable is NOT native ARM64 (got $arch) - refusing to ship it"
+          }
+          Write-Host "OK: native ARM64 binary" -ForegroundColor Green
+
+      - name: Prepare Upload
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path 'Release/PiliPlus-Win-ARM64' | Out-Null
+          New-Item -ItemType Directory -Force -Path 'PiliPlus-Win-ARM64-Setup' | Out-Null
+          $bundle = 'build/windows/arm64/runner/Release'
+          if (-not (Test-Path $bundle)) { throw "bundle dir missing: $bundle" }
+          Copy-Item -Path "$bundle/*" -Destination 'Release/PiliPlus-Win-ARM64/' -Recurse -Force
+          $setup = Get-ChildItem -Path 'dist' -Recurse -Filter '*.exe' | Select-Object -First 1
+          if (-not $setup) { throw "no setup executable produced under dist/" }
+          Copy-Item $setup.FullName "PiliPlus-Win-ARM64-Setup/PiliPlus_windows_${{ env.version }}_arm64_setup.exe" -Force
+          Get-ChildItem 'Release/PiliPlus-Win-ARM64' | Select-Object Name, Length
+          Get-ChildItem 'PiliPlus-Win-ARM64-Setup'
+
+      - name: Compress portable
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "Release/PiliPlus-Win-ARM64" -DestinationPath "PiliPlus_windows_${{ env.version }}_arm64_portable.zip"
+
+      - name: Release
+        if: ${{ github.event.inputs.tag != '' }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.event.inputs.tag }}
+          name: ${{ github.event.inputs.tag }}
+          files: |
+            PiliPlus_windows_*_arm64_portable.zip
+            PiliPlus-Win-ARM64-Setup/PiliPlus_windows_*_arm64_setup.exe
+
+      - name: Upload arm64 portable
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: Windows-file-arm64-release
+          path: PiliPlus_windows_*_arm64_portable.zip
+
+      - name: Upload arm64 setup
+        uses: actions/upload-artifact@v7
+        with:
+          archive: false
+          name: Windows-setup-arm64-release
+          path: PiliPlus-Win-ARM64-Setup/PiliPlus_windows_*_arm64_setup.exe
