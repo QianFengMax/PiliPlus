@@ -121,6 +121,64 @@ if ($verified -match 'init_unknown\.hpp') {
 }
 
 # ---------------------------------------------------------------------------
+# 3. media_kit_video -> restore the D3D9 platform enum token
+# ---------------------------------------------------------------------------
+# media_kit_video keeps a D3D9 fallback in its ANGLE display-attribute chain.
+# chromium/8127 no longer exports EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE, so the
+# header fails to compile with C2065. The value has been stable across ANGLE
+# releases (0x3207, still listed in ANGLE's deleted-extension notes) and ARM64
+# has no D3D9 path at all, so the token is supplied when the headers omit it -
+# eglInitialize simply fails and the chain falls through to WARP, as before.
+Write-Step "Patching media_kit_video D3D9 platform token"
+
+$asmHeaders = @(Get-ChildItem $GitCacheDir -Directory |
+    Where-Object { $_.Name -like "media-kit-*" } |
+    ForEach-Object {
+        $candidate = Join-Path $_.FullName "media_kit_video/windows/angle_surface_manager.h"
+        if (Test-Path $candidate) { Get-Item $candidate }
+    })
+
+if ($asmHeaders.Count -gt 0) {
+    $guard = @'
+// chromium/8127 ANGLE removed the D3D9 platform type. media_kit_video still
+// references it in its display-attribute fallback chain, so restore the token
+// with its long-standing value. ARM64 has no D3D9 path; eglInitialize fails and
+// the chain continues to the WARP attributes.
+#ifndef EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE
+#define EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE 0x3207
+#endif
+'@
+
+    foreach ($asmHeader in $asmHeaders) {
+        Write-Host "target: $($asmHeader.FullName)"
+        $h = Get-Content $asmHeader.FullName -Raw
+
+        if ($h -notmatch 'EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE') {
+            Write-Host "OK: does not use the D3D9 token" -ForegroundColor Green
+            continue
+        }
+        if ($h -match 'define EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE') {
+            Write-Host "OK: token already supplied" -ForegroundColor Green
+            continue
+        }
+
+        # Insert right after the GLES includes so it is visible to the
+        # constexpr attribute arrays below.
+        $anchor = "#include <GLES2/gl2ext.h>"
+        if ($h -notmatch [regex]::Escape($anchor)) {
+            throw "unexpected angle_surface_manager.h layout: GLES include anchor not found"
+        }
+        $h = $h -replace [regex]::Escape($anchor), ($anchor + "`n`n" + $guard)
+        $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+        [System.IO.File]::WriteAllText($asmHeader.FullName, $h, $utf8NoBom)
+        Write-Host "OK: EGL_PLATFORM_ANGLE_TYPE_D3D9_ANGLE restored" -ForegroundColor Green
+    }
+}
+else {
+    throw "media_kit_video/windows/angle_surface_manager.h not found under $GitCacheDir"
+}
+
+# ---------------------------------------------------------------------------
 # 3. drop any cached x64 native libraries
 # ---------------------------------------------------------------------------
 # media_kit_libs_windows_video extracts libmpv/ANGLE into the CMake binary dir
